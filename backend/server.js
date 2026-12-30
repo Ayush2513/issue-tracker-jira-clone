@@ -6,6 +6,7 @@ const cookieParser = require("cookie-parser");
 const http = require("http");
 const { Server } = require("socket.io");
 const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
 const User = require("./models/User");
 const Issue = require("./models/Issue");
 
@@ -31,14 +32,68 @@ io.use(async (socket, next) => {
     if (!tokenPart) return next(new Error("Not authenticated"));
     const token = decodeURIComponent(tokenPart.slice("token=".length));
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const user = await User.findById(decoded.id).select("_id role");
+    const user = await User.findById(decoded.id).select("_id name role");
     if (!user) return next(new Error("Not authenticated"));
     socket.userId = String(user._id);
+    socket.userName = user.name;
     socket.userRole = user.role;
     next();
   } catch (error) {
     next(new Error("Not authenticated"));
   }
+});
+
+const activeEditors = new Map();
+const editingAttempts = new Map();
+
+const editorList = () => [...activeEditors.entries()].map(([socketId, editor]) => ({ socketId, ...editor }));
+const publishEditorList = () => io.emit("editing:list", editorList());
+const clearEditor = (socketId) => {
+  if (!activeEditors.delete(socketId)) return false;
+  publishEditorList();
+  return true;
+};
+
+io.on("connection", (socket) => {
+  socket.emit("editing:list", editorList());
+
+  socket.on("editing:start", async (issueId) => {
+    const attempt = (editingAttempts.get(socket.id) || 0) + 1;
+    editingAttempts.set(socket.id, attempt);
+    clearEditor(socket.id);
+
+    try {
+      if (typeof issueId !== "string" || !mongoose.isValidObjectId(issueId)) return;
+      const issue = await Issue.findById(issueId).select("reporter assignee");
+      if (!socket.connected || editingAttempts.get(socket.id) !== attempt || !issue) return;
+
+      const userCanEdit = socket.userRole === "admin"
+        || String(issue.reporter) === socket.userId
+        || String(issue.assignee) === socket.userId;
+      if (!userCanEdit) return;
+
+      activeEditors.set(socket.id, {
+        issueId: String(issue._id),
+        userId: socket.userId,
+        name: socket.userName,
+      });
+      publishEditorList();
+    } catch (error) {
+      if (editingAttempts.get(socket.id) === attempt) clearEditor(socket.id);
+      console.error("Could not announce issue editor:", error.message);
+    }
+  });
+
+  socket.on("editing:stop", () => {
+    editingAttempts.set(socket.id, (editingAttempts.get(socket.id) || 0) + 1);
+    clearEditor(socket.id);
+  });
+
+  socket.on("disconnect", () => {
+    editingAttempts.set(socket.id, (editingAttempts.get(socket.id) || 0) + 1);
+    clearEditor(socket.id);
+    editingAttempts.delete(socket.id);
+  });
 });
 
 // Middleware

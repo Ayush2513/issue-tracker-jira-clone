@@ -20,6 +20,12 @@ const transitionPath = (current, target) => {
   return STATUSES.slice(from + 1, to + 1)
 }
 const freshForm = () => ({ title: '', description: '', priority: 'medium', status: 'open', assignee: '', dueDate: '' })
+const formatEditorNames = (names) => names.length < 2 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+
+function EditingBadge({ names }) {
+  if (!names.length) return null
+  return <div className="editing-badge">✎ {formatEditorNames(names)} {names.length === 1 ? 'is' : 'are'} editing</div>
+}
 
 function ProfileMenu({ user, onLogout }) {
   return <details className="profile-menu-wrap">
@@ -31,19 +37,41 @@ function ProfileMenu({ user, onLogout }) {
   </details>
 }
 
-function IssueModal({ issue, users, onClose, onSave }) {
+function IssueModal({ issue, users, otherEditors, onClose, onSave }) {
   const [form, setForm] = useState(issue ? { title: issue.title, description: issue.description || '', priority: issue.priority, status: issue.status, assignee: issue.assignee?._id || '', dueDate: dateValue(issue.dueDate) } : freshForm())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const editingStopRef = useRef(null)
+  useEffect(() => {
+    if (!issue?._id) return undefined
+    let editing = true
+    const announceEditing = () => {
+      if (editing && socket.connected) socket.emit('editing:start', issue._id)
+    }
+    const stopEditing = () => {
+      if (!editing) return
+      editing = false
+      socket.off('connect', announceEditing)
+      if (socket.connected) socket.emit('editing:stop')
+    }
+    editingStopRef.current = stopEditing
+    socket.on('connect', announceEditing)
+    announceEditing()
+    return () => {
+      stopEditing()
+      if (editingStopRef.current === stopEditing) editingStopRef.current = null
+    }
+  }, [issue?._id])
   function set(field, value) { setForm((current) => ({ ...current, [field]: value })) }
   async function submit(event) {
     event.preventDefault(); setBusy(true); setError('')
-    try { await onSave(form, issue?.version); onClose() }
+    try { await onSave(form, issue?.version); editingStopRef.current?.(); onClose() }
     catch (err) { setError(err.message); if (err.status === 409) setError('Someone saved a newer version. Close this dialog, refresh the list, then reopen the issue.') }
     finally { setBusy(false) }
   }
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><form className="issue-modal task-modal" role="dialog" aria-modal="true" aria-labelledby="issue-modal-title" onSubmit={submit}>
     <div className="modal-head"><div><div className="eyebrow">{issue ? 'ISSUE DETAILS' : 'NEW WORK ITEM'}</div><h2 id="issue-modal-title">{issue ? 'Edit issue' : 'Create an issue'}</h2></div><button type="button" className="modal-close" aria-label="Close dialog" onClick={onClose}>×</button></div>
+    {issue && otherEditors.length > 0 && <div className="editing-warning" role="status" aria-live="polite" aria-atomic="true">{formatEditorNames(otherEditors)} {otherEditors.length === 1 ? 'is' : 'are'} editing this too. Check with them before saving.</div>}
     {error && <div className="form-error" role="alert">{error}</div>}
     <label>Title<input autoFocus maxLength="160" placeholder="What needs to get done?" value={form.title} onChange={(event) => set('title', event.target.value)} required/></label>
     <label>Description<textarea rows="4" maxLength="5000" placeholder="Add context and acceptance criteria…" value={form.description} onChange={(event) => set('description', event.target.value)}/></label>
@@ -92,6 +120,7 @@ export default function Dashboard({ user }) {
   const [error, setError] = useState('')
   const [modalIssue, setModalIssue] = useState(undefined)
   const [live, setLive] = useState(false)
+  const [editorEntries, setEditorEntries] = useState([])
   const [activityOpen, setActivityOpen] = useState(false)
 
   useEffect(() => { const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1) }, 250); return () => window.clearTimeout(timer) }, [search])
@@ -113,11 +142,14 @@ export default function Dashboard({ user }) {
   useEffect(() => {
     socket.connect()
     const onChange = () => { loadRef.current(false) }
-    const onConnect = () => setLive(true)
-    const onDisconnect = () => setLive(false)
-    socket.on('issue:changed', onChange); socket.on('connect', onConnect); socket.on('disconnect', onDisconnect)
-    return () => { socket.off('issue:changed', onChange); socket.off('connect', onConnect); socket.off('disconnect', onDisconnect); socket.disconnect() }
+    const onEditingList = (list) => setEditorEntries(Array.isArray(list) ? list.filter((editor) => editor.socketId !== socket.id) : [])
+    const onConnect = () => { setLive(true); setEditorEntries([]) }
+    const onDisconnect = () => { setLive(false); setEditorEntries([]) }
+    socket.on('issue:changed', onChange); socket.on('editing:list', onEditingList); socket.on('connect', onConnect); socket.on('disconnect', onDisconnect)
+    return () => { socket.off('issue:changed', onChange); socket.off('editing:list', onEditingList); socket.off('connect', onConnect); socket.off('disconnect', onDisconnect); socket.disconnect() }
   }, [])
+
+  const getEditorNames = (issueId) => [...new Set(editorEntries.filter((editor) => editor.issueId === issueId).map((editor) => editor.name).filter(Boolean))]
 
   const saveIssue = async (form, version) => {
     if (version === undefined) {
@@ -157,6 +189,6 @@ export default function Dashboard({ user }) {
         <div className="summary-row"><div className="summary-card"><div className="summary-label">OPEN WORK <span className="summary-icon violet">◷</span></div><div className="summary-value">{openCount}<span className="summary-change">open or in progress</span></div><div className="summary-track"><i style={{ width: `${stats.total ? (openCount / stats.total) * 100 : 0}%` }}/></div></div><div className="summary-card"><div className="summary-label">CLOSED <span className="summary-icon mint">✓</span></div><div className="summary-value">{stats.counts.closed}<span className="summary-change">issues completed</span></div><div className="summary-track mint-track"><i style={{ width: `${stats.total ? (stats.counts.closed / stats.total) * 100 : 0}%` }}/></div></div><div className="summary-card"><div className="summary-label">OVERDUE <span className="summary-icon amber">!</span></div><div className="summary-value">{stats.overdue}<span className="summary-change">past due and not closed</span></div><div className="summary-note">{stats.overdue ? 'Review due dates with your team.' : 'You’re all caught up on due dates.'}</div></div></div>
         <div className="board-heading"><div><h2>Issues</h2><p>Move each issue through open, in progress, resolved, and closed.</p></div><div className="board-tools"><label className="filter-select">Status<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1) }}><option value="all">All statuses</option>{STATUSES.map((value) => <option key={value} value={value}>{LABELS[value]}</option>)}</select></label><label className="filter-select">Priority<select value={priority} onChange={(event) => { setPriority(event.target.value); setPage(1) }}><option value="all">All priorities</option>{PRIORITIES.map((value) => <option key={value} value={value}>{value[0].toUpperCase() + value.slice(1)}</option>)}</select></label><label className="issue-search"><span>⌕</span><input placeholder="Search titles" value={search} onChange={(event) => setSearch(event.target.value)}/></label></div></div>
         {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={() => load()} aria-label="Retry loading issues">Retry</button></div>}
-        {loading ? <div className="board-loading"><span className="spinner"/>Loading issues…</div> : total === 0 ? <div className="empty-state"><span className="empty-state-icon">▤</span><h3>{query || status !== 'all' || priority !== 'all' ? 'No issues match these filters' : 'Your board is ready for its first issue'}</h3><p>{query || status !== 'all' || priority !== 'all' ? 'Try another search or clear a filter.' : 'Add a title, set an owner, and give the team a clear next step.'}</p>{query || status !== 'all' || priority !== 'all' ? <button className="cancel-button" onClick={() => { setSearch(''); setStatus('all'); setPriority('all') }}>Clear filters</button> : <button className="primary-button" onClick={() => setModalIssue(null)}>Create the first issue</button>}</div> : <><div className="kanban-board task-board">{statusCards.map(({ status: columnStatus, issues: columnIssues }) => <section className="board-column" key={columnStatus}><div className="column-title"><span className={`column-indicator status-dot-${columnStatus}`}/><h3>{LABELS[columnStatus]}</h3><span className="column-count">{stats.counts[columnStatus]}</span></div><div className="issue-list">{columnIssues.map((issue) => <article className="issue-card task-card" key={issue._id}><div className="issue-card-top"><span className="issue-type">{issue.priority === 'highest' ? '!' : '•'}</span><span className="issue-key">ISSUE-{issue._id.slice(-5).toUpperCase()}</span><button className="issue-menu" title="Edit issue" aria-label={`Edit ${issue.title}`} onClick={() => setModalIssue(issue)}>Edit</button></div><h4>{issue.title}</h4>{issue.description && <p className="issue-description">{issue.description}</p>}<div className="issue-tags"><span className={`priority-tag priority-${issue.priority}`}><i>●</i>{issue.priority}</span>{issue.dueDate && <span className={`due-tag ${isOverdue(issue.dueDate, issue.status) ? 'overdue' : ''}`}>Due {new Date(issue.dueDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>}</div><div className="issue-footer"><span className="issue-assignee"><span className="avatar issue-avatar">{initials(issue.assignee?.name || issue.reporter?.name)}</span><span>{issue.assignee?.name || 'Unassigned'}</span></span><select aria-label={`Move ${issue.title}`} value={issue.status} onChange={(event) => changeStatus(issue, event.target.value)}>{nextStatuses(issue.status).map((value) => <option key={value} value={value}>{LABELS[value]}</option>)}</select></div>{user.role === 'admin' && <button className="admin-delete" onClick={() => deleteIssue(issue)}>Delete issue</button>}</article>)}{columnIssues.length === 0 && <div className="empty-column">No issues in {LABELS[columnStatus].toLowerCase()}.</div>}</div></section>)}</div><div className="pagination"><span>{total === 0 ? 'No issues' : `Showing ${(page - 1) * 12 + 1}–${Math.min(page * 12, total)} of ${total} issues`}</span><div><button disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>← Previous</button><span>Page {page} of {pages}</span><button disabled={page >= pages} onClick={() => setPage((value) => value + 1)}>Next →</button></div></div></>}
-      </section></main>{modalIssue !== undefined && <IssueModal issue={modalIssue} users={users} onClose={() => setModalIssue(undefined)} onSave={saveIssue} />}{activityOpen && <ActivityPanel onClose={() => setActivityOpen(false)} />}</div>
+        {loading ? <div className="board-loading"><span className="spinner"/>Loading issues…</div> : total === 0 ? <div className="empty-state"><span className="empty-state-icon">▤</span><h3>{query || status !== 'all' || priority !== 'all' ? 'No issues match these filters' : 'Your board is ready for its first issue'}</h3><p>{query || status !== 'all' || priority !== 'all' ? 'Try another search or clear a filter.' : 'Add a title, set an owner, and give the team a clear next step.'}</p>{query || status !== 'all' || priority !== 'all' ? <button className="cancel-button" onClick={() => { setSearch(''); setStatus('all'); setPriority('all') }}>Clear filters</button> : <button className="primary-button" onClick={() => setModalIssue(null)}>Create the first issue</button>}</div> : <><div className="kanban-board task-board">{statusCards.map(({ status: columnStatus, issues: columnIssues }) => <section className="board-column" key={columnStatus}><div className="column-title"><span className={`column-indicator status-dot-${columnStatus}`}/><h3>{LABELS[columnStatus]}</h3><span className="column-count">{stats.counts[columnStatus]}</span></div><div className="issue-list">{columnIssues.map((issue) => <article className="issue-card task-card" key={issue._id}><div className="issue-card-top"><span className="issue-type">{issue.priority === 'highest' ? '!' : '•'}</span><span className="issue-key">ISSUE-{issue._id.slice(-5).toUpperCase()}</span><button className="issue-menu" title="Edit issue" aria-label={`Edit ${issue.title}`} onClick={() => setModalIssue(issue)}>Edit</button></div><EditingBadge names={getEditorNames(issue._id)} /><h4>{issue.title}</h4>{issue.description && <p className="issue-description">{issue.description}</p>}<div className="issue-tags"><span className={`priority-tag priority-${issue.priority}`}><i>●</i>{issue.priority}</span>{issue.dueDate && <span className={`due-tag ${isOverdue(issue.dueDate, issue.status) ? 'overdue' : ''}`}>Due {new Date(issue.dueDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>}</div><div className="issue-footer"><span className="issue-assignee"><span className="avatar issue-avatar">{initials(issue.assignee?.name || issue.reporter?.name)}</span><span>{issue.assignee?.name || 'Unassigned'}</span></span><select aria-label={`Move ${issue.title}`} value={issue.status} onChange={(event) => changeStatus(issue, event.target.value)}>{nextStatuses(issue.status).map((value) => <option key={value} value={value}>{LABELS[value]}</option>)}</select></div>{user.role === 'admin' && <button className="admin-delete" onClick={() => deleteIssue(issue)}>Delete issue</button>}</article>)}{columnIssues.length === 0 && <div className="empty-column">No issues in {LABELS[columnStatus].toLowerCase()}.</div>}</div></section>)}</div><div className="pagination"><span>{total === 0 ? 'No issues' : `Showing ${(page - 1) * 12 + 1}–${Math.min(page * 12, total)} of ${total} issues`}</span><div><button disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>← Previous</button><span>Page {page} of {pages}</span><button disabled={page >= pages} onClick={() => setPage((value) => value + 1)}>Next →</button></div></div></>}
+      </section></main>{modalIssue !== undefined && <IssueModal issue={modalIssue} users={users} otherEditors={modalIssue ? getEditorNames(modalIssue._id) : []} onClose={() => setModalIssue(undefined)} onSave={saveIssue} />}{activityOpen && <ActivityPanel onClose={() => setActivityOpen(false)} />}</div>
 }
